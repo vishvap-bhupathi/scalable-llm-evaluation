@@ -54,5 +54,6 @@ class EvaluationEngine:
             metadata=EvaluationMetadata(
                 evaluator_name=self._evaluator.name,
                 evaluator_version=self._evaluator.version,
+                model=getattr(self._evaluator, "model_id", None),
             ),
         )

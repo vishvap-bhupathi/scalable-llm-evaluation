@@ -6,8 +6,8 @@ and measuring operational performance.
 
 Current scope: Python packaging, a FastAPI application factory, a liveness
 endpoint, API documentation, provisional contracts, an internal token-overlap
-baseline engine, and automated tests. Job APIs, semantic evaluators, PostgreSQL,
-Redis workers, Docker, and CI are future work.
+baseline engine, an optional sentence-embedding evaluator, and automated tests.
+Job APIs, PostgreSQL, Redis workers, Docker, and CI are future work.
 
 ## Installation
 
@@ -191,11 +191,161 @@ stop-word removal, or model tokenization. Its tokens are not provider billing to
 
 The `RelevanceEvaluator` protocol requires only a name, version, and
 `score(prompt, response)` method. Another relevance implementation can be injected
-into `EvaluationEngine`. Future embedding or judge adapters can implement that
+into `EvaluationEngine`. Other embedding or judge adapters can implement that
 interface, but must separately address loading, provider calls, provenance,
 measurement accounting, and reproducibility. Async/provider cancellation and
 faithfulness coordination will need deliberate design; no plugin registry is
-needed for this baseline. No models or external services are used now.
+needed for this baseline. Jaccard uses no models or external services.
+
+## Sentence-embedding relevance (optional)
+
+`evaluation/semantic.py` implements `SentenceEmbeddingEvaluator` behind the same
+relevance interface; the default engine still uses Jaccard. Sentence embeddings
+map text to dense numeric vectors whose direction can capture related meaning
+beyond matching words. This implementation uses
+`sentence-transformers/all-MiniLM-L6-v2` on CPU, pinned to model repository revision
+`1110a243fdf4706b3f48f1d95db1a4f5529b4d41`. The model card describes 384-dimensional
+embeddings and truncation beyond 256 word pieces; the request character limits do
+not prevent this truncation. See the [model card](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2)
+and [Sentence Transformers loading documentation](https://sbert.net/docs/package_reference/sentence_transformer/model.html).
+
+Raw cosine is `dot(a, b) / (norm(a) * norm(b))`, in [-1, 1]. The reported score
+is `max(0, cosine)`: negative similarity maps to zero, positive similarity stays
+unchanged. Thus orthogonal vectors score zero rather than 0.5. Numerical rounding
+is clamped to the cosine range. This score is not a calibrated probability or
+directly interchangeable with Jaccard. Empty/mismatched/nonfinite/zero vectors
+raise ValueError. Blank or non-string text is rejected before loading a model.
+
+Method metadata: `sentence_embedding_cosine_clipped`, version `1.0.0`. The model
+metadata includes its name and pinned revision. No token usage, cost, faithfulness,
+job status, or job ID is manufactured. Cosine may assign high similarity to
+contradictions or topical but incorrect answers; this is not a factual correctness
+or faithfulness evaluator. Domain/language bias, truncation, and numeric variation
+across library/hardware versions remain limitations.
+
+### Dependencies, loading, and resources
+
+The optional `semantic` extra keeps PyTorch and Sentence Transformers out of the
+minimal development setup. Its resolved dependency set is in
+`requirements-semantic.lock`; it includes the existing development tools.
+
+```sh
+.venv/bin/python -m pip install --require-hashes -r requirements-semantic.lock
+.venv/bin/python -m pip install --no-build-isolation --no-deps -e .
+```
+
+Regenerate deliberately on Python 3.12:
+
+```sh
+.venv/bin/python -m piptools compile --extra dev --extra semantic --generate-hashes --allow-unsafe --strip-extras --output-file requirements-semantic.lock pyproject.toml
+```
+
+Model weights are separate from Python dependencies. An approved real-model CPU
+smoke test downloaded only the pinned snapshot's 10 required files (91,567,913
+bytes). The five-example benchmark has not been run with the real model.
+The adapter always
+uses `local_files_only=True`, `trust_remote_code=False`, and `device="cpu"`.
+Without an approved, pre-populated local model cache it fails instead of downloading.
+Acquiring weights requires separate approval; there is no automatic download path.
+The existing ignore rules exclude `models/` and `data/`; keep caches outside Git.
+
+Loading is lazy, not at application import or evaluator construction. A lock guards
+a process-ID/revision cache shared by evaluator instances, so successful model
+loading occurs once per process. Failed loads are not cached. Future worker setup
+should initialize within each process (prefer spawn, not fork after threads/model
+initialization). No worker infrastructure is added here. CPU is explicit for
+Apple Silicon/other-platform portability; no MPS/CUDA assumptions are made.
+All 66 locked packages passed a binary-wheel compatibility preflight and were
+installed on Python 3.12.16, macOS 15.8.1 arm64, including PyTorch 2.15.0 and
+Sentence Transformers 5.7.0. Other deployment platforms still need validation.
+The semantic lock is resolved for this Python 3.12 Apple Silicon environment;
+it is not a universal cross-platform lock. Regenerate and verify on other targets.
+
+PyTorch, Transformers, and model files require substantially more disk and memory
+than Jaccard. Each process owns a model allocation; measure actual resident memory
+before choosing worker counts. The first score call includes lazy initialization
+in measured processing latency; subsequent calls reuse the model. Warm up before
+latency experiments and report cold-start separately. Model inference remains
+outside HTTP routes. See the single-run observations below; these are not a
+controlled performance benchmark.
+
+For the approved cache location, set this in the shell before running examples:
+
+```sh
+export HF_HOME="$PWD/models/huggingface"
+export HF_HUB_OFFLINE=1
+```
+
+These settings use existing local files; they do not provision a missing model.
+
+```python
+from llm_eval.evaluation.semantic import SentenceEmbeddingEvaluator
+
+# Requires approved model artifacts already in the local cache.
+engine = EvaluationEngine(SentenceEmbeddingEvaluator())
+outcome = engine.evaluate(request)
+```
+
+### Verified CPU integration smoke test
+
+Prompt: "How does a cache reduce database load?"
+
+| Response | Raw cosine | Normalized score | Encoding time |
+| --- | --- | --- | --- |
+| A cache reduces database load by reusing stored query results. | 0.7979434632 | 0.7979434632 | 121.04 ms |
+| Saturn has rings made of ice and rock. | 0.0261662516 | 0.0261662516 | 14.13 ms |
+
+In the measured process (CPU, 4 Torch threads), library import took 5,878.95 ms;
+model loading after import took 195.34 ms. Two later normal engine evaluations
+of the relevant pair took 10.05 and 10.02 ms and returned the same score. The model
+loader was called once and model object identity was reused. Initial encoding can
+include runtime warm-up; the difference between these calls is not evidence of
+different workload performance. The initial encoding measurements exclude cosine
+calculation; the repeated engine measurements include scoring overhead.
+
+Metadata matched `sentence_embedding_cosine_clipped`, version `1.0.0`, and the
+pinned model identifier/revision. Inference ran with offline mode enabled.
+Peak total process resident memory was 461.1 MiB, including libraries and inference,
+not model weights alone. The virtual environment occupied approximately 1.13 GiB
+(up from 79 MiB); the ignored model cache occupied 87.4 MiB. These single-run
+observations verify integration, not accuracy, general superiority, or capacity.
+
+Nonblocking notices concerned unsupported macOS process-output redirection and
+anonymous Hub rate limits. No dependency versions or scoring logic were changed.
+
+### Initial exploratory benchmark
+
+`benchmarks/relevance_initial.json` contains five assistant-authored examples labeled
+directly relevant, semantic paraphrase with little overlap, partially relevant,
+unrelated, and contradictory/misleading. These are provisional reference categories
+awaiting human review, not verified human annotations, model scores, calibrated
+numeric targets, or an independently annotated evaluation dataset. Each row records
+its label source. Human reviewers should confirm or revise categories before an
+accuracy study. The contradiction case intentionally exposes the
+difference between similarity and correctness.
+
+After dependency setup and separate approval/provisioning of model artifacts:
+
+```sh
+HF_HOME="$PWD/models/huggingface" HF_HUB_OFFLINE=1 .venv/bin/python benchmarks/compare_relevance.py > /private/tmp/relevance-results.jsonl
+```
+
+The script scores identical prompt/response pairs with both methods and emits
+JSON lines retaining reference labels and their source separately from scores,
+method/model metadata,
+processing latency, Python/library versions, CPU device, and machine architecture.
+It cannot download weights. Record the repository commit, model revision, complete
+lockfile, and benchmark file with results. Review scores and rankings by category;
+do not compare numeric values as calibrated equivalents. Inspect paraphrases and
+contradictions explicitly. This tiny handpicked set is a smoke benchmark, not
+evidence of general superiority. Collect a larger independently labeled set and
+define an assessment criterion before making quality claims. Timing includes
+cold initialization on the first pair and is not a controlled speed comparison.
+
+Unit tests use injected embeddings and mocked constructors to validate mathematics,
+metadata, cache behavior, local-only CPU loading options, and engine integration
+without installing inference dependencies or downloading any weights. They do not
+validate real model quality, real loading compatibility, or measured model resources.
 
 [Repository](https://github.com/vishvap-bhupathi/scalable-llm-evaluation) ·
 [Notion Project HQ](https://app.notion.com/p/419b8643ca7c80f1a301c34c023dfe66)
