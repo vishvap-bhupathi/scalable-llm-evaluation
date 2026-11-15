@@ -1,0 +1,27 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "scalable-llm-evaluation"
+version = "0.1.0"
+description = "A distributed LLM evaluation and observability service."
+requires-python = ">=3.12,<3.13"
+authors = [
+    { name = "Vishva Bhupathi" },
+    { name = "Abhinaya Allu" },
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "editables>=0.5,<1",
+    "hatchling>=1.27,<2",
+    "pip-tools>=7.4,<8",
+]
+
+[project.urls]
+Repository = "https://github.com/vishvap-bhupathi/scalable-llm-evaluation"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/llm_eval"]
