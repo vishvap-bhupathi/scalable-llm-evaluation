@@ -26,8 +26,8 @@ python3.12 -m venv .venv
 ```
 
 `pyproject.toml` is the source of dependency requirements. The development lock
-includes packaging and lock-generation tools; the package currently has no runtime
-dependencies. Hatchling builds the package without creating source-tree egg-info.
+includes runtime, testing, linting, packaging, and lock-generation tools.
+Hatchling builds the package without creating source-tree egg-info.
 The `editables` development dependency supports Hatchling's editable installations.
 The version in project metadata is the single source of package version information.
 
