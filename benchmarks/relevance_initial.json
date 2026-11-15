@@ -1,0 +1,37 @@
+[
+  {
+    "id": "direct",
+    "reference_category": "directly relevant",
+    "prompt": "How does a cache reduce database load?",
+    "response": "A cache reduces database load by reusing stored query results.",
+    "label_source": "assistant-authored provisional category; awaiting human review"
+  },
+  {
+    "id": "paraphrase",
+    "reference_category": "semantically relevant with little overlap",
+    "prompt": "Why do birds migrate?",
+    "response": "Seasonal travel helps avian species find food and suitable breeding conditions.",
+    "label_source": "assistant-authored provisional category; awaiting human review"
+  },
+  {
+    "id": "partial",
+    "reference_category": "partially relevant",
+    "prompt": "Explain how Redis and PostgreSQL support asynchronous jobs.",
+    "response": "PostgreSQL stores job records durably.",
+    "label_source": "assistant-authored provisional category; awaiting human review"
+  },
+  {
+    "id": "unrelated",
+    "reference_category": "unrelated",
+    "prompt": "How does a cache reduce database load?",
+    "response": "Saturn has rings made of ice and rock.",
+    "label_source": "assistant-authored provisional category; awaiting human review"
+  },
+  {
+    "id": "contradiction",
+    "reference_category": "contradictory or misleading",
+    "prompt": "Does a cache always guarantee that database results are current?",
+    "response": "A cache always guarantees database results are current and never needs invalidation.",
+    "label_source": "assistant-authored provisional category; awaiting human review"
+  }
+]
