@@ -1,19 +1,13 @@
 """Opt-in tests against an existing dedicated llm_eval_test database only."""
 
-import os
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 from threading import Barrier
 from uuid import uuid4
 
 import pytest
-from alembic.config import Config
-from sqlalchemy import delete, func, inspect, select
-from sqlalchemy.engine import make_url
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 
-from alembic import command
-from llm_eval.config import DatabaseSettings
 from llm_eval.db.models import EvaluationJob, EvaluationResult
 from llm_eval.db.session import build_engine, build_session_factory
 from llm_eval.persistence import jobs as repository
@@ -30,48 +24,6 @@ from llm_eval.services.jobs import (
 pytestmark = pytest.mark.integration
 SPEC = EvaluatorSpec(evaluator_name="token_overlap_jaccard", evaluator_version="1.0.0")
 REQUEST = EvaluationRequest(prompt="question", response="answer", metrics=["relevance"])
-
-
-@pytest.fixture(scope="module")
-def database():
-    raw = os.environ.get("LLM_EVAL_INTEGRATION_DATABASE_URL")
-    if not raw:
-        pytest.skip(
-            "Dedicated integration URL not supplied; no database setup performed"
-        )
-    settings = DatabaseSettings(database_url=raw)
-    url = make_url(settings.database_url.get_secret_value())
-    if (
-        url.database != "llm_eval_test"
-        or url.host not in {"127.0.0.1", "localhost"}
-        or url.port != 55432
-        or url.query
-    ):
-        pytest.fail(
-            "Integration URL must target local llm_eval_test:55432 only", pytrace=False
-        )
-    engine = build_engine(settings)
-    with engine.connect() as connection:
-        assert (
-            connection.exec_driver_sql("SELECT current_database()").scalar_one()
-            == "llm_eval_test"
-        )
-        names = set(inspect(connection).get_table_names())
-        assert names <= {"evaluation_jobs", "evaluation_results", "alembic_version"}
-    previous = os.environ.get("LLM_EVAL_DATABASE_URL")
-    os.environ["LLM_EVAL_DATABASE_URL"] = settings.database_url.get_secret_value()
-    try:
-        command.upgrade(
-            Config(str(Path(__file__).parents[2] / "alembic.ini")),
-            "0001_evaluation_schema",
-        )
-    finally:
-        if previous is None:
-            os.environ.pop("LLM_EVAL_DATABASE_URL", None)
-        else:
-            os.environ["LLM_EVAL_DATABASE_URL"] = previous
-    yield engine, settings
-    engine.dispose()
 
 
 @pytest.fixture

@@ -73,11 +73,33 @@ class EvaluationRequest(ContractModel):
         return self
 
 
+class EvaluatorSelection(StrEnum):
+    JACCARD = "jaccard"
+    SENTENCE_EMBEDDING = "sentence_embedding"
+
+
+class EvaluationSubmissionRequest(EvaluationRequest):
+    """Planned HTTP submission; selection does not enable or execute an evaluator."""
+
+    evaluator: EvaluatorSelection = EvaluatorSelection.JACCARD
+
+    @field_validator("metrics")
+    @classmethod
+    def relevance_only(cls, value: list[EvaluationMetric]) -> list[EvaluationMetric]:
+        if value != [EvaluationMetric.RELEVANCE]:
+            raise ValueError("only relevance is implemented for API submissions")
+        return value
+
+    def to_evaluation_request(self) -> EvaluationRequest:
+        """Remove HTTP selection before passing validated input to internal services."""
+        return EvaluationRequest.model_validate(self.model_dump(exclude={"evaluator"}))
+
+
 class EvaluationJobResponse(ContractModel):
-    """Submission acknowledgement; identifiers are supplied by a future service."""
+    """Acknowledgement reporting persisted state, including idempotent replays."""
 
     job_id: UUID
-    status: Literal[JobStatus.QUEUED]
+    status: JobStatus
     submitted_at: Timestamp
 
 
