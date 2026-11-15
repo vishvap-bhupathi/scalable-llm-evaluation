@@ -11,13 +11,20 @@ authors = [
     { name = "Vishva Bhupathi" },
     { name = "Abhinaya Allu" },
 ]
-dependencies = []
+dependencies = [
+    "fastapi>=0.115,<1",
+    "pydantic>=2.10,<3",
+    "uvicorn>=0.34,<1",
+]
 
 [project.optional-dependencies]
 dev = [
     "editables>=0.5,<1",
     "hatchling>=1.27,<2",
     "pip-tools>=7.4,<8",
+    "pytest>=8.3,<10",
+    "httpx>=0.28,<1",
+    "ruff>=0.9,<1",
 ]
 
 [project.urls]
@@ -25,3 +32,14 @@ Repository = "https://github.com/vishvap-bhupathi/scalable-llm-evaluation"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/llm_eval"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib"
+
+[tool.ruff]
+target-version = "py312"
+cache-dir = ".venv/.ruff_cache"
+
+[tool.ruff.lint]
+select = ["E", "F", "I"]
