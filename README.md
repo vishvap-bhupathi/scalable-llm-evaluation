@@ -7,8 +7,8 @@ and measuring operational performance.
 Current scope: Python packaging, a FastAPI application factory, a liveness
 endpoint, API documentation, provisional contracts, an internal token-overlap
 baseline engine, an optional sentence-embedding evaluator, and automated tests.
-Internal PostgreSQL persistence services are implemented below. Job APIs, Redis
-workers, application containers, and CI remain future work.
+PostgreSQL-backed submission, status, and result endpoints are implemented. Redis
+workers, automatic job execution, application containers, and CI remain future work.
 
 ## Installation
 
@@ -22,8 +22,8 @@ python3.12 -m venv .venv
 
 The lock includes runtime and development dependencies with exact versions and
 artifact hashes. The editable installation makes `llm_eval` importable while
-reflecting source edits. Existing health and evaluation components need no database
-configuration or external services.
+reflecting source edits. Health and internal evaluators need no database; evaluation
+HTTP endpoints require explicit database configuration and a migrated PostgreSQL schema.
 
 ## Run
 
@@ -51,9 +51,9 @@ The default interactive documentation loads its UI assets from a public CDN.
 .venv/bin/python -m pip check
 ```
 
-Tests use FastAPI TestClient to send in-process requests, with no running server,
-paid APIs, database, or model downloads. They cover the health response, docs,
-OpenAPI contract, and independent factory instances.
+Database-independent tests use injected services and need no running server, paid
+APIs, PostgreSQL, or model downloads. The opt-in integration suite uses the dedicated
+local PostgreSQL test database. See Task 7E below for private setup and commands.
 
 ### Known test dependency warning
 
@@ -80,26 +80,24 @@ routes remain separate from initialization.
 
 ## Provisional evaluation API contracts
 
-`src/llm_eval/schemas/evaluation.py` defines data models only. No evaluation
-submission, status, or result endpoints exist, and these models are not exposed
-in the running application's OpenAPI document. `/health`, `/docs`, and
-`/openapi.json` remain the implemented endpoints. Contract unit tests live in
-`tests/test_evaluation_schemas.py`.
+`src/llm_eval/schemas/evaluation.py` defines the shared internal and API-specific
+contracts. Submission, status, and result routes expose their response models in
+OpenAPI; the Task 7 sections below describe current HTTP behavior. Contract unit
+tests live in `tests/test_evaluation_schemas.py`.
 
 The proposed lifecycle is submission → queued → processing → completed or failed.
-A job may fail before processing starts. Future submission code must generate
-unique UUID job identifiers; validating a UUID cannot guarantee uniqueness.
-There is no queue, persistence, retry policy, or transition engine yet. The internal
-baseline below runs independently of these proposed job contracts.
+A job may fail before processing starts. Persistence generates UUIDs and enforces
+uniqueness and conditional lifecycle transitions. There is no queue or automatic
+execution/retry policy; internal evaluators remain separate from HTTP handlers.
 
 | Model | Proposed responsibility |
 | --- | --- |
 | `EvaluationRequest` | Required `prompt`, `response`, and explicit `metrics`; optional `reference_context`. |
-| `EvaluationJobResponse` | A queued acknowledgement with `job_id` and `submitted_at`. |
+| `EvaluationJobResponse` | An acknowledgement with `job_id`, actual persisted status, and `submitted_at`; replays may report any job state. |
 | `EvaluationStatusResponse` | Current state, submission/start/finish times, optional public error. |
 | `EvaluationResultResponse` | Completed or failed outcome, independently optional scores and measurements, evaluator provenance. |
 
-Assumptions to review before implementing the asynchronous API:
+Shared contract assumptions (HTTP submissions apply the narrower Task 7 rules):
 
 - Request text preserves whitespace, but blank strings are rejected. Prompt and
   response each allow at most 32,000 characters; context allows 128,000. These are
@@ -113,7 +111,8 @@ Assumptions to review before implementing the asynchronous API:
   optional; a completed job need not contain both scores.
 - Unknown measurements are `null`, distinct from measured zero. Latency and cost
   must be finite and nonnegative; token counts must be nonnegative integers.
-  Failed results may contain partial measurements. `processing_latency_ms` is
+  The internal result contract permits partial failed measurements, but persistence
+  and HTTP currently expose failed jobs without measurements. `processing_latency_ms` is
   optional because a job may fail before any measurement exists.
 - `processing_latency_ms` means evaluator execution time, excluding queue wait.
   End-to-end job latency is `finished_at - submitted_at`; processing wall time
@@ -134,8 +133,8 @@ Assumptions to review before implementing the asynchronous API:
   validate values; cross-record checks belong to the persistence service, which
   rejects unrequested result scores and mismatched evaluator metadata.
 
-These contracts may change before the job API is implemented. They are a design
-foundation, not evidence that evaluations can be submitted or executed.
+These contracts remain provisional. HTTP submission persists jobs, but no automatic
+execution is provided until workers are implemented.
 
 ## Internal evaluation engine and deterministic baseline
 
@@ -778,8 +777,9 @@ The integration fixture accepts only postgresql+psycopg URLs targeting
 the actual connected database before setup, uses the existing Alembic revision,
 does not create/drop databases or tables manually, and never clears all rows.
 Each case cleans up only its own UUID-tagged jobs and their cascading results.
-The fixture may apply the reviewed migration **only to the dedicated test database**
-when explicitly opted in. Provisioning that database is a separate step.
+The shared integration fixture now requires the existing reviewed revision and
+empty application tables; it performs no migrations or schema setup. Provisioning
+and migration are separate approved steps. Unexpected data causes refusal, not reset.
 
 Verified cases cover creation/retrieval, completion, queued/processing failure,
 terminal-state rejection, competing claims/completions, completion-versus-failure
@@ -820,3 +820,341 @@ the reported results above include actual local PostgreSQL execution.
 
 [Repository](https://github.com/vishvap-bhupathi/scalable-llm-evaluation) ·
 [Notion Project HQ](https://app.notion.com/p/419b8643ca7c80f1a301c34c023dfe66)
+
+## Evaluation submission contract (Task 7A)
+
+Task 7A introduced data contracts and evaluator identity resolution. Tasks 7C–7D
+now expose submission, status, and result routes with OpenAPI documentation.
+Health behavior is unchanged.
+
+The submission body is:
+
+```json
+{
+  "prompt": "How does caching reduce database load?",
+  "response": "It reuses stored query results.",
+  "reference_context": null,
+  "metrics": ["relevance"],
+  "evaluator": "jaccard"
+}
+```
+
+`EvaluationSubmissionRequest` inherits the internal `EvaluationRequest` text,
+size, and unknown-field validation. Its API-specific selection defaults to
+`jaccard`; `sentence_embedding` is the other allowed name. Metrics remain required
+and must be exactly `["relevance"]`. Faithfulness, including combined requests
+with context, is rejected because no faithfulness evaluator exists. Internal
+`EvaluationRequest` still supports its original relevance/faithfulness contracts.
+Call `to_evaluation_request()` before passing submission input to the internal
+engine or persistence service; this removes the HTTP-only evaluator field.
+
+Clients cannot supply model names, revisions, paths, or executable configuration.
+The server's allowlist resolves identity into a frozen, scalar-only
+`EvaluatorConfiguration` compatible with the existing persistence `EvaluatorSpec`:
+
+| Selection | Method | Version | Model |
+| --- | --- | --- | --- |
+| `jaccard` (default) | `token_overlap_jaccard` | `1.0.0` | null |
+| `sentence_embedding` | `sentence_embedding_cosine_clipped` | `1.0.0` | `sentence-transformers/all-MiniLM-L6-v2@1110a243fdf4706b3f48f1d95db1a4f5529b4d41` |
+
+Snapshots identify the evaluator intended for a job and make later interpretation
+and idempotency fingerprints reproducible. New jobs must store the resolved
+snapshot; existing jobs retain their stored snapshot when server defaults change.
+Selection imports no inference libraries, loads/downloads no model, performs no
+inference, and connects to no database. The resolver's identity metadata comes
+from the existing evaluator definitions to avoid duplicating method versions.
+
+**Selection is separate from enablement.** A valid semantic selection describes
+intent, not permission or runtime readiness. Semantic HTTP capability is
+disabled by default; Task 7B settings and the Task 7C submission gate enforce
+explicit enablement. Even enabled submission only stores a snapshot.
+
+`EvaluationJobResponse.status` now accepts all four persisted job states: queued,
+processing, completed, and failed. A matching idempotent replay must acknowledge
+the actual current state, preserving the original ID and submission timestamp;
+it must never reset a completed or failed job to queued. Idempotency keys are
+**globally scoped** until authentication and tenant ownership are implemented.
+Header validation and HTTP response behavior are documented under Task 7C.
+
+`ErrorResponse` defines the public envelope
+`{"error": {"code": "idempotency_conflict", "message": "Key reused."}}`, reusing
+the existing bounded public error fields and rejecting unknown fields. Shape
+validation does not sanitize arbitrary text: HTTP handlers must supply
+safe messages and omit raw input, SQL, credentials, and internal exceptions.
+
+Failed-job HTTP retrieval must explicitly report `status: "failed"` and sanitized
+error information, with unavailable measurements left null. It must not create a
+result row or fabricate scores, latency, tokens, or cost. Task 7D implements that mapping. Redis delivery,
+workers, recovery, and authentication remain absent.
+
+## Application wiring and safe errors (Task 7B)
+
+FastAPI lifespan now owns optional database resources. `create_app()` constructs
+an independent application without reading settings, connecting, or loading models.
+At lifespan startup, `ApplicationSettings` reads environment variables explicitly;
+no dotenv file is loaded automatically. If a validated database URL is present,
+the application creates one synchronous engine, session factory, and `JobService`
+per application/process. Engine construction is lazy and does not probe the server.
+The existing service owns one short session/transaction per operation. Shutdown
+clears the service reference and disposes the engine in a thread pool, including
+when setup fails after engine construction.
+
+`LLM_EVAL_DATABASE_URL` remains optional for liveness. When absent, startup succeeds
+and `get_job_service` raises a safe 503 if requested. Invalid supplied URL or
+application settings cause startup to fail with `Invalid application configuration.`
+without including the original validation details. An unreachable database does
+not prevent startup, since no connection is attempted. `/health` remains HTTP 200
+with exactly `{"status":"ok"}` independent of database availability; it is a
+liveness check, not a database readiness check.
+
+`LLM_EVAL_SEMANTIC_ENABLED` is a boolean server setting, **false by default**.
+It is stored on application state and is independent of evaluator selection.
+Enabling it loads no inference library/model and performs no inference or download.
+The submission endpoint enforces this flag. Enabling it permits semantic job
+records but does not enable execution.
+It does not verify that dependencies or approved model artifacts are available.
+
+`api/dependencies.py` resolves the lifespan-owned service without sharing a live
+SQLAlchemy session. Synchronous database handlers use normal `def`
+(or explicitly offload an entire synchronous operation); calling synchronous SQL
+from an `async def` handler would block the event loop. Dependency injection means
+a route asks for a service rather than constructing it, allowing tests to replace
+it through `app.dependency_overrides[get_job_service]`.
+
+`api/errors.py` registers centralized responses using `ErrorResponse`:
+
+| Failure | Status | Public code |
+| --- | --- | --- |
+| Request validation | 422 | `validation_error` |
+| Idempotency conflict | 409 | `idempotency_conflict` |
+| Missing configured service, pool checkout timeout, recognized connection availability failure | 503 | `service_unavailable` |
+| Unexpected error, programming/integrity failure, unclassified database failure | 500 | `internal_error` |
+
+Validation output deliberately omits per-field input/context to avoid echoing
+prompts or secrets. Recognized database availability errors include invalidated
+connections and psycopg operational failures with no SQLSTATE, connection-class
+SQLSTATEs, connection capacity exhaustion, or server shutdown/not-ready states.
+Other operational errors are not automatically called outages. Responses use fixed
+messages and `Cache-Control: no-store`; they never serialize SQL or exception text.
+Application diagnostics record only exception class names, not request bodies,
+URLs, parameters, or tracebacks. Server-level exception logging is a separate
+operational concern: restrict access to those logs and do not expose debug mode
+or enable sensitive SQL/request logging. The public schema itself does not redact
+arbitrary messages supplied by other code.
+
+Unit tests add temporary test-only routes and inject mocked resources; production
+OpenAPI contains `/health` and the three evaluation operations. TestClient must be used as a context manager
+to run lifespan. Startup creates no connection and performs no migrations, Redis
+delivery, or model execution. Task 7 adds no runtime dependency or schema change.
+
+## Persistent submission endpoint (Task 7C)
+
+Task 7C supersedes the earlier route-planning notes: **POST `/evaluations` is now
+implemented** and documented in OpenAPI; Task 7D adds GET status/result endpoints. No inference, model loading, Redis publication, or worker execution
+occurs during submission. Newly created jobs remain queued until future workers
+exist; this endpoint does not schedule automatic processing.
+
+Run the application with a valid `LLM_EVAL_DATABASE_URL` targeting your already
+migrated development database. Supply private settings through the environment;
+do not paste connection URLs into command examples or logs. `/health` continues
+to work without database configuration; submission then returns sanitized 503.
+
+Example request against an explicitly started local application:
+
+```sh
+curl -i -X POST http://127.0.0.1:8000/evaluations \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: cache-example-1' \
+  -d '{"prompt":"How does caching reduce database load?","response":"It reuses stored query results.","metrics":["relevance"]}'
+```
+
+Illustrative response (IDs/timestamps are generated by persistence):
+
+```http
+HTTP/1.1 202 Accepted
+Location: /evaluations/12345678-1234-4234-8234-123456789abc/status
+Cache-Control: no-store
+Content-Type: application/json
+
+{"job_id":"12345678-1234-4234-8234-123456789abc","status":"queued","submitted_at":"2026-11-15T20:00:00Z"}
+```
+
+The Location value identifies the implemented status resource. The acknowledgement reports the persisted ID, actual
+current status, and original submission timestamp. The synchronous handler calls
+`JobService.create()` in FastAPI's thread pool. That service commits before
+returning, so 202 is returned only after successful persistence, not before commit.
+202 means accepted for later processing, not that an evaluation ran or succeeded.
+
+`evaluator` defaults to `jaccard`. An explicit `sentence_embedding` selection is
+rejected with 503 unless `LLM_EVAL_SEMANTIC_ENABLED=true`. Even when enabled,
+submission only persists the pinned evaluator snapshot; it never checks/loads
+weights or runs inference. Only relevance is accepted. Unsupported metrics,
+evaluator names, fields, or malformed inputs produce sanitized 422 responses.
+
+The optional `Idempotency-Key` must be one header value containing 1–128 characters
+and at least one non-whitespace character. It is preserved exactly and is
+case-sensitive; duplicate header values are rejected. Matching retries reuse the
+existing persisted job and return 202 with its actual status, including processing,
+completed, or failed. Different request/evaluator content under the same key
+returns 409. Without a key, each submission creates a new job. Keys remain
+**globally scoped** until authentication and tenant ownership are implemented.
+If a client cannot tell whether a commit succeeded, retry with the same key.
+
+Missing database configuration or recognized database availability failures return
+503; unexpected internal failures return 500. Error handling uses fixed public
+messages without prompts, credentials, SQL, or tracebacks. These responses do not
+include a successful-submission Location header. The route does not expose
+lifecycle transitions or state versions for clients to modify.
+
+Task 7C API tests inject mocked services and prohibit database/model operations.
+They validate HTTP mapping, selection/gating, replay acknowledgements, header
+rules, failure responses, and off-event-loop execution. They do not independently
+prove HTTP-to-PostgreSQL integration; the subsequent Task 7E run below supplies
+that separate verification. PostgreSQL integration tests remain opt-in.
+
+## Job status and result retrieval (Task 7D)
+
+Task 7D implements both GET routes, superseding the earlier notes that these were
+planned only. `POST /evaluations` and `/health` retain their existing behavior.
+These synchronous handlers read through the existing JobService in FastAPI's
+thread pool. GET does not claim, complete, fail, or otherwise change a job, and
+retrieval performs no inference or queue delivery.
+
+Using the UUID returned by POST:
+
+```sh
+curl -i http://127.0.0.1:8000/evaluations/12345678-1234-4234-8234-123456789abc/status
+curl -i http://127.0.0.1:8000/evaluations/12345678-1234-4234-8234-123456789abc
+```
+
+| Endpoint / job state | HTTP status | Response model |
+| --- | --- | --- |
+| Status endpoint, any existing state | 200 | `EvaluationStatusResponse` |
+| Result endpoint, queued or processing | 202 | `EvaluationStatusResponse` |
+| Result endpoint, completed | 200 | Stored `EvaluationResultResponse` |
+| Result endpoint, failed | 200 | Terminal `EvaluationResultResponse`, sanitized error, measurements null |
+| Either endpoint, unknown valid UUID | 404 | Public error envelope |
+| Either endpoint, malformed UUID | 422 | Sanitized validation error |
+| Database unavailable | 503 | Public error envelope |
+| Unexpected failure / inconsistent completed outcome | 500 | Public error envelope |
+
+Illustrative queued response (200 from status; 202 from result):
+
+```json
+{
+  "job_id": "12345678-1234-4234-8234-123456789abc",
+  "status": "queued",
+  "submitted_at": "2026-11-15T20:00:00Z",
+  "started_at": null,
+  "finished_at": null,
+  "error": null
+}
+```
+
+Processing includes a start timestamp and no finish. Pending result responses
+contain lifecycle fields only, with no invented measurement fields. Newly
+submitted jobs remain queued until workers exist; polling does not execute them.
+The separate status route supports lightweight lifecycle polling without fetching
+stored evaluation measurements.
+
+Completed results include stored scores, evaluator metadata, timestamps, and any
+available latency/token/cost measurements. Missing optional values remain null;
+actual zero values remain zero. A completed job with no result is an internal
+consistency error (500), not a pending result. A status observed just before a
+concurrent transition is a valid snapshot; a later poll may show the newer state.
+
+Failed retrieval explicitly returns `status: "failed"`, lifecycle timestamps,
+and an allowlisted public error code/message. Stored free-text error messages are
+not echoed. Unknown/missing failure codes fall back to a generic evaluation-failed
+message. All score, latency, token, and cost fields remain null; no failed-job
+result row is read or created. HTTP 200 means the failed outcome was successfully
+retrieved, not that evaluation succeeded. Failed-response metadata remains null
+because no executed evaluator provenance is asserted.
+
+Status/result responses use `Cache-Control: no-store`. Response models omit
+prompts, response text, state versions, configuration snapshots, SQL, and internal
+exceptions. OpenAPI documents separate 200 terminal-result and 202 pending-status
+schemas. Database-independent API tests inject services and prohibit inference
+and real database calls; Task 7E below separately verifies HTTP-to-PostgreSQL
+behavior. Redis, workers, authentication, and automatic processing are
+still absent.
+
+## Verified PostgreSQL-backed API tests (Task 7E)
+
+Final PostgreSQL-enabled verification passed **324 tests, zero failures, zero
+skips**: 297 database-independent cases, 12 persistence integration cases, and
+**15 HTTP integration cases**. This is local verification, not CI or a load test.
+
+The new `tests/integration/test_evaluation_api.py` runs FastAPI TestClient through
+the real application lifespan, engine, JobService, and PostgreSQL transaction
+path. It does not override the job-service dependency. `tests/integration/conftest.py`
+shares strict database safety checks with the persistence suite: only the explicit
+`LLM_EVAL_INTEGRATION_DATABASE_URL` targeting localhost port 55432 and database
+`llm_eval_test` is accepted, without query overrides. The connected database,
+exact expected public table names, revision `0001_evaluation_schema`, and empty
+job/result tables are checked before any test writes. The fixture performs no
+migration, database creation, table reset, or development-data cleanup.
+
+Before running, verify the approved Compose service is healthy, private `.env.test`
+is mode 0600 and Git-ignored, and the test database is already migrated and contains
+no unexpected records. Do not substitute the development database or reset data
+to make these checks pass. Run with secrets supplied only through subprocess
+environment variables, not command-line arguments:
+
+```sh
+.venv/bin/python - <<'PY'
+import os
+import subprocess
+from dotenv import dotenv_values
+
+env = os.environ.copy()
+env["LLM_EVAL_INTEGRATION_DATABASE_URL"] = dotenv_values(
+    ".env.test", interpolate=False
+)["LLM_EVAL_DATABASE_URL"]
+subprocess.run([".venv/bin/python", "-m", "pytest", "-q"], env=env, check=True)
+PY
+```
+
+To run only HTTP integration cases, append
+`tests/integration/test_evaluation_api.py` to the pytest arguments. Without the
+integration URL, all 27 PostgreSQL integration cases skip and unit tests remain
+independent of PostgreSQL/Docker. TestClient is used as a context manager so
+application startup and shutdown run.
+
+Verified API behavior includes committed submission acknowledgements with stored
+UUID/status/timestamp, queued status, pending results, completed scores and
+metadata, NULL-versus-zero preservation, failed outcomes without result rows,
+idempotent replay (including completed jobs), conflicts, invalid input/IDs,
+unknown IDs, semantic gating, OpenAPI models, and unchanged health behavior.
+Internal services prepare terminal states; no public testing endpoints exist.
+Model loading and both evaluators' scoring calls are prohibited by test guards,
+even when semantic submission is explicitly enabled.
+
+Two barrier-synchronized concurrent HTTP submissions with the same key both
+returned 202 with identical job acknowledgements; PostgreSQL contained exactly
+one matching job. This verifies the tested two-client scenario, not throughput
+or general distributed reliability.
+
+The database-unavailability case injects a psycopg connection failure at the
+application engine boundary after disposing only that test client's pool. It
+verifies a sanitized 503 and no success Location header while `/health` remains
+available. It is fault injection, not an actual PostgreSQL outage experiment;
+no container is stopped or modified.
+
+Each HTTP test records its generated idempotency keys before sending requests,
+then deletes only matching test-owned jobs after TestClient shutdown. Foreign-key
+cascade cleans their results, including when a committed submission's response
+fails. The shared fixture also verifies no job/result rows remain after the suite.
+Final checks confirmed zero test job/result records and unchanged development
+schema/data fingerprints; private content and credentials were not printed.
+
+The first run had one assertion failure: the test used the prompt “different”
+and incorrectly treated that word in the fixed public conflict message as leaked
+input. A unique private-input marker corrected the assertion; no application bug
+or production-code correction was required. Final Ruff lint/format, dependency,
+and whitespace checks passed. Pip's disabled-cache permission warning was nonblocking.
+
+Remaining limitations: no Redis delivery, workers/recovery, automatic execution,
+authentication/tenant ownership, or outbox. Idempotency keys are globally scoped.
+Passing HTTP/database tests does not establish deployment security, outage recovery,
+load capacity, or exactly-once queue processing.

@@ -102,7 +102,7 @@ def test_job_acknowledgement_json() -> None:
 @pytest.mark.parametrize(
     ("model", "data"),
     [
-        (EvaluationJobResponse, {"status": "processing"}),
+        (EvaluationJobResponse, {"status": "unknown"}),
         (EvaluationStatusResponse, {"status": "unknown"}),
         (EvaluationResultResponse, {"status": "processing"}),
     ],
@@ -110,8 +110,7 @@ def test_job_acknowledgement_json() -> None:
 def test_invalid_status(model: type, data: dict) -> None:
     payload = result_data()
     if model is EvaluationJobResponse:
-        payload.pop("started_at")
-        payload.pop("finished_at")
+        payload = {"job_id": JOB, "submitted_at": SUBMITTED}
     with pytest.raises(ValidationError):
         model(**(payload | data))
 

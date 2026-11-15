@@ -36,3 +36,20 @@ class DatabaseSettings(BaseSettings):
         if url.port is not None and not 1 <= url.port <= 65535:
             raise ValueError("database URL port must be between 1 and 65535")
         return value
+
+
+class ApplicationSettings(BaseSettings):
+    """Optional database wiring and an independent semantic capability flag."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="LLM_EVAL_", env_file=None, extra="forbid", hide_input_in_errors=True
+    )
+    database_url: SecretStr | None = Field(default=None, repr=False)
+    semantic_enabled: bool = False
+
+    @field_validator("database_url")
+    @classmethod
+    def validate_optional_url(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is not None:
+            DatabaseSettings(database_url=value)
+        return value
