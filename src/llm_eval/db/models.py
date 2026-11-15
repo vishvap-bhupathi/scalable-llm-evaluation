@@ -1,0 +1,220 @@
+"""PostgreSQL storage mappings, separate from public Pydantic contracts."""
+
+from datetime import datetime
+from decimal import Decimal
+from uuid import UUID as PythonUUID
+from uuid import uuid4
+
+from sqlalchemy import (
+    BigInteger,
+    CheckConstraint,
+    ForeignKey,
+    Index,
+    Integer,
+    MetaData,
+    Numeric,
+    String,
+    Text,
+    UniqueConstraint,
+    text,
+)
+from sqlalchemy.dialects.postgresql import (
+    ARRAY,
+    DOUBLE_PRECISION,
+    JSONB,
+    TIMESTAMP,
+    UUID,
+)
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+class Base(DeclarativeBase):
+    metadata = MetaData(naming_convention={"pk": "pk_%(table_name)s"})
+
+
+class EvaluationJob(Base):
+    __tablename__ = "evaluation_jobs"
+    __table_args__ = (
+        CheckConstraint(
+            "char_length(prompt) BETWEEN 1 AND 32000",
+            name="ck_evaluation_jobs_prompt_length",
+        ),
+        CheckConstraint(
+            "char_length(response) BETWEEN 1 AND 32000",
+            name="ck_evaluation_jobs_response_length",
+        ),
+        CheckConstraint(
+            "reference_context IS NULL OR "
+            "char_length(reference_context) BETWEEN 1 AND 128000",
+            name="ck_evaluation_jobs_context_length",
+        ),
+        CheckConstraint(
+            "requested_metrics IN (ARRAY['relevance']::text[], "
+            "ARRAY['faithfulness']::text[], ARRAY['relevance','faithfulness']::text[])",
+            name="ck_evaluation_jobs_metrics",
+        ),
+        CheckConstraint(
+            "NOT ('faithfulness' = ANY(requested_metrics)) "
+            "OR reference_context IS NOT NULL",
+            name="ck_evaluation_jobs_faithfulness_context",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(evaluator_config) = 'object'",
+            name="ck_evaluation_jobs_config_object",
+        ),
+        CheckConstraint(
+            "status IN ('queued', 'processing', 'completed', 'failed')",
+            name="ck_evaluation_jobs_status",
+        ),
+        CheckConstraint(
+            "(status = 'queued' AND started_at IS NULL AND finished_at IS NULL) OR "
+            "(status = 'processing' AND started_at IS NOT NULL "
+            "AND finished_at IS NULL) OR "
+            "(status = 'completed' AND started_at IS NOT NULL "
+            "AND finished_at IS NOT NULL) OR "
+            "(status = 'failed' AND finished_at IS NOT NULL)",
+            name="ck_evaluation_jobs_status_timestamps",
+        ),
+        CheckConstraint(
+            "isfinite(submitted_at) AND "
+            "(started_at IS NULL OR isfinite(started_at)) AND "
+            "(finished_at IS NULL OR isfinite(finished_at))",
+            name="ck_evaluation_jobs_finite_timestamps",
+        ),
+        CheckConstraint(
+            "(started_at IS NULL OR started_at >= submitted_at) AND "
+            "(finished_at IS NULL OR finished_at >= submitted_at) AND "
+            "(started_at IS NULL OR finished_at IS NULL OR finished_at >= started_at)",
+            name="ck_evaluation_jobs_timestamp_order",
+        ),
+        CheckConstraint(
+            "(error_code IS NULL AND error_message IS NULL) OR "
+            "(status = 'failed' AND error_code IS NOT NULL "
+            "AND error_message IS NOT NULL)",
+            name="ck_evaluation_jobs_error_state",
+        ),
+        CheckConstraint(
+            "error_code IS NULL OR error_code ~ '^[a-z][a-z0-9_]{0,63}$'",
+            name="ck_evaluation_jobs_error_code",
+        ),
+        CheckConstraint(
+            "error_message IS NULL OR char_length(error_message) BETWEEN 1 AND 1000",
+            name="ck_evaluation_jobs_error_message_length",
+        ),
+        CheckConstraint("state_version >= 0", name="ck_evaluation_jobs_state_version"),
+        CheckConstraint(
+            "(idempotency_key IS NULL AND request_fingerprint IS NULL) OR "
+            "(idempotency_key IS NOT NULL AND request_fingerprint IS NOT NULL)",
+            name="ck_evaluation_jobs_idempotency_pair",
+        ),
+        CheckConstraint(
+            "idempotency_key IS NULL OR char_length(idempotency_key) BETWEEN 1 AND 128",
+            name="ck_evaluation_jobs_idempotency_key_length",
+        ),
+        CheckConstraint(
+            "request_fingerprint IS NULL OR request_fingerprint ~ '^[0-9a-f]{64}$'",
+            name="ck_evaluation_jobs_fingerprint",
+        ),
+        UniqueConstraint("idempotency_key", name="uq_evaluation_jobs_idempotency_key"),
+        Index("ix_evaluation_jobs_submitted_at_id", "submitted_at", "id"),
+        Index(
+            "ix_evaluation_jobs_queued_submitted_at_id",
+            "submitted_at",
+            "id",
+            postgresql_where=text("status = 'queued'"),
+        ),
+    )
+
+    id: Mapped[PythonUUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid4
+    )
+    prompt: Mapped[str] = mapped_column(Text)
+    response: Mapped[str] = mapped_column(Text)
+    reference_context: Mapped[str | None] = mapped_column(Text)
+    requested_metrics: Mapped[list[str]] = mapped_column(ARRAY(Text))
+    evaluator_config: Mapped[dict[str, object]] = mapped_column(
+        JSONB(none_as_null=True)
+    )
+    status: Mapped[str] = mapped_column(Text, server_default=text("'queued'"))
+    submitted_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), server_default=text("clock_timestamp()")
+    )
+    started_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    error_message: Mapped[str | None] = mapped_column(String(1000))
+    state_version: Mapped[int] = mapped_column(Integer, server_default=text("0"))
+    idempotency_key: Mapped[str | None] = mapped_column(String(128))
+    request_fingerprint: Mapped[str | None] = mapped_column(String(64))
+    result: Mapped["EvaluationResult | None"] = relationship(
+        back_populates="job",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        lazy="raise",
+    )
+
+
+class EvaluationResult(Base):
+    __tablename__ = "evaluation_results"
+    __table_args__ = (
+        CheckConstraint(
+            "relevance_score IS NULL OR relevance_score BETWEEN 0 AND 1",
+            name="ck_evaluation_results_relevance_score",
+        ),
+        CheckConstraint(
+            "faithfulness_score IS NULL OR faithfulness_score BETWEEN 0 AND 1",
+            name="ck_evaluation_results_faithfulness_score",
+        ),
+        CheckConstraint(
+            "processing_latency_ms IS NULL OR (processing_latency_ms >= 0 "
+            "AND processing_latency_ms < 'Infinity'::double precision)",
+            name="ck_evaluation_results_processing_latency",
+        ),
+        CheckConstraint(
+            "input_tokens IS NULL OR input_tokens >= 0",
+            name="ck_evaluation_results_input_tokens",
+        ),
+        CheckConstraint(
+            "output_tokens IS NULL OR output_tokens >= 0",
+            name="ck_evaluation_results_output_tokens",
+        ),
+        CheckConstraint(
+            "estimated_cost_usd IS NULL OR (estimated_cost_usd >= 0 "
+            "AND estimated_cost_usd < 'Infinity'::numeric)",
+            name="ck_evaluation_results_estimated_cost",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(additional_metadata) = 'object'",
+            name="ck_evaluation_results_metadata_object",
+        ),
+        CheckConstraint(
+            "isfinite(created_at)", name="ck_evaluation_results_created_at_finite"
+        ),
+    )
+
+    job_id: Mapped[PythonUUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey(
+            "evaluation_jobs.id",
+            ondelete="CASCADE",
+            name="fk_evaluation_results_job_id_evaluation_jobs",
+        ),
+        primary_key=True,
+    )
+    relevance_score: Mapped[float | None] = mapped_column(DOUBLE_PRECISION)
+    faithfulness_score: Mapped[float | None] = mapped_column(DOUBLE_PRECISION)
+    processing_latency_ms: Mapped[float | None] = mapped_column(DOUBLE_PRECISION)
+    input_tokens: Mapped[int | None] = mapped_column(BigInteger)
+    output_tokens: Mapped[int | None] = mapped_column(BigInteger)
+    estimated_cost_usd: Mapped[Decimal | None] = mapped_column(Numeric(20, 10))
+    evaluator_name: Mapped[str | None] = mapped_column(Text)
+    evaluator_version: Mapped[str | None] = mapped_column(Text)
+    model: Mapped[str | None] = mapped_column(Text)
+    pricing_version: Mapped[str | None] = mapped_column(Text)
+    additional_metadata: Mapped[dict[str, object]] = mapped_column(
+        JSONB(none_as_null=True), default=dict, server_default=text("'{}'::jsonb")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), server_default=text("clock_timestamp()")
+    )
+    job: Mapped[EvaluationJob] = relationship(back_populates="result", lazy="raise")

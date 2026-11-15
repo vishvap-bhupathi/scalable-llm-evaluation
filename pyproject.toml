@@ -15,6 +15,10 @@ dependencies = [
     "fastapi>=0.115,<1",
     "pydantic>=2.10,<3",
     "uvicorn>=0.34,<1",
+    "sqlalchemy>=2.0,<3",
+    "alembic>=1.14,<2",
+    "psycopg[binary]>=3.2,<4",
+    "pydantic-settings>=2.7,<3",
 ]
 
 [project.optional-dependencies]
@@ -37,6 +41,7 @@ packages = ["src/llm_eval"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "--import-mode=importlib"
+markers = ["integration: opt-in tests against dedicated local llm_eval_test only"]
 
 [tool.ruff]
 target-version = "py312"
