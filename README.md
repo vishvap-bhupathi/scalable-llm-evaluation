@@ -5,8 +5,9 @@ Abhinaya Allu. The goal is a distributed service for evaluating LLM responses
 and measuring operational performance.
 
 Current scope: Python packaging, a FastAPI application factory, a liveness
-endpoint, API documentation, and automated tests. Evaluation execution, job APIs,
-PostgreSQL, Redis workers, Docker, and CI are future work.
+endpoint, API documentation, provisional contracts, an internal token-overlap
+baseline engine, and automated tests. Job APIs, semantic evaluators, PostgreSQL,
+Redis workers, Docker, and CI are future work.
 
 ## Installation
 
@@ -86,7 +87,8 @@ in the running application's OpenAPI document. `/health`, `/docs`, and
 The proposed lifecycle is submission → queued → processing → completed or failed.
 A job may fail before processing starts. Future submission code must generate
 unique UUID job identifiers; validating a UUID cannot guarantee uniqueness.
-There is no queue, persistence, evaluator, retry policy, or transition engine yet.
+There is no queue, persistence, retry policy, or transition engine yet. The internal
+baseline below runs independently of these proposed job contracts.
 
 | Model | Proposed responsibility |
 | --- | --- |
@@ -105,7 +107,7 @@ Assumptions to review before implementing the asynchronous API:
   Metrics have no silent defaults. Latency, tokens, and cost are measurements,
   rather than selectable quality metrics in this provisional contract.
 - Scores use a provisional normalized 0–1 scale. Scoring algorithms and rubric
-  versions are not defined yet. Relevance and faithfulness are independently
+  versions remain method-specific. Relevance and faithfulness are independently
   optional; a completed job need not contain both scores.
 - Unknown measurements are `null`, distinct from measured zero. Latency and cost
   must be finite and nonnegative; token counts must be nonnegative integers.
@@ -133,6 +135,67 @@ Assumptions to review before implementing the asynchronous API:
 
 These contracts may change before the job API is implemented. They are a design
 foundation, not evidence that evaluations can be submitted or executed.
+
+## Internal evaluation engine and deterministic baseline
+
+The engine runs a relevance evaluator locally, without HTTP or job execution.
+`evaluation/engine.py` coordinates supported metrics, measures evaluator call
+duration using a monotonic performance clock, and creates a validated internal
+`EvaluationOutcome`. `evaluation/relevance.py` contains the pure scoring function
+and its small adapter. `evaluation/__init__.py` establishes the package;
+`tests/test_evaluation_engine.py` covers scoring and coordination.
+
+```python
+from llm_eval.evaluation.engine import EvaluationEngine
+from llm_eval.schemas.evaluation import EvaluationRequest
+
+request = EvaluationRequest(
+    prompt="red blue", response="blue green", metrics=["relevance"]
+)
+outcome = EvaluationEngine().evaluate(request)
+assert outcome.relevance_score == 1 / 3
+```
+
+Method: `token_overlap_jaccard`, version `1.0.0`.
+
+1. Apply Python `str.casefold()` to each input.
+2. Extract maximal runs matching `[a-z0-9]+`; punctuation, underscores, whitespace,
+   and any remaining non-ASCII characters separate tokens.
+3. Convert each token list to a set, discarding order and repetition.
+4. For prompt set P and response set R, score = `len(P & R) / len(P | R)`.
+   If either set is empty, return `0.0`, including when both are empty.
+
+Examples: `RED, blue!` versus `red blue` scores 1; `red blue` versus `blue green`
+scores 1/3; `red` versus `green` scores 0; punctuation-only inputs score 0.
+The pure scorer handles empty strings; the existing request model still rejects
+blank request text. Punctuation-only nonblank requests may reach the scorer.
+
+The score is deterministic; timing varies per run. `processing_latency_ms` covers
+only the evaluator call, excluding request validation, outcome construction, and
+any future queue wait. It is not end-to-end job latency or a throughput benchmark.
+No job ID, status, timestamps, faithfulness score, token usage, or cost is produced.
+Existing score/measurement constraints and metadata are reused without inventing
+job lifecycle data. Model and pricing metadata remain null.
+
+The engine rejects faithfulness-only and combined metric requests before scoring;
+it does not silently return partial success. The request contract can describe
+future metrics beyond those currently executable. Evaluator failures propagate to
+the caller; future job coordination must decide how to record them.
+
+This lexical baseline does not measure semantic relevance, factual correctness,
+or faithfulness. It ignores word order,
+negation, repetition, and meaning; copied prompt words can score highly while a
+correct paraphrase scores poorly. It performs poorly for non-ASCII/multilingual
+text. It applies case folding but no other Unicode normalization, stemming,
+stop-word removal, or model tokenization. Its tokens are not provider billing tokens.
+
+The `RelevanceEvaluator` protocol requires only a name, version, and
+`score(prompt, response)` method. Another relevance implementation can be injected
+into `EvaluationEngine`. Future embedding or judge adapters can implement that
+interface, but must separately address loading, provider calls, provenance,
+measurement accounting, and reproducibility. Async/provider cancellation and
+faithfulness coordination will need deliberate design; no plugin registry is
+needed for this baseline. No models or external services are used now.
 
 [Repository](https://github.com/vishvap-bhupathi/scalable-llm-evaluation) ·
 [Notion Project HQ](https://app.notion.com/p/419b8643ca7c80f1a301c34c023dfe66)
