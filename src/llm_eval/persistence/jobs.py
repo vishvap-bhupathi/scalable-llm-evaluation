@@ -6,7 +6,13 @@ from sqlalchemy import exists, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from llm_eval.db.models import EvaluationJob, EvaluationResult
+from llm_eval.db.models import EvaluationJob, EvaluationOutbox, EvaluationResult
+
+
+def insert_initial_outbox(session: Session, job_id: UUID) -> None:
+    """Flush delivery intent in the caller's job-creation transaction."""
+    session.add(EvaluationOutbox(job_id=job_id, delivery_generation=1))
+    session.flush()
 
 
 def insert_job(session: Session, values: dict[str, object]) -> UUID | None:
@@ -43,6 +49,8 @@ def transition(
     allowed_states: tuple[str, ...],
     target: str,
     error: tuple[str, str] | None = None,
+    *,
+    claim_token: UUID | None = None,
 ) -> EvaluationJob | None:
     """Compare-and-swap locks the matching job row until the caller commits."""
     values: dict[str, object] = {
@@ -51,10 +59,13 @@ def transition(
     }
     if target == "processing":
         values["started_at"] = func.clock_timestamp()
+        values["next_attempt_at"] = None
     else:
         values["finished_at"] = func.clock_timestamp()
     if error is not None:
         values.update(error_code=error[0], error_message=error[1])
+    if claim_token is not None:
+        values.update(claim_token=None, worker_id=None, lease_expires_at=None)
     no_result = ~exists(
         select(EvaluationResult.job_id).where(
             EvaluationResult.job_id == EvaluationJob.id
@@ -67,6 +78,12 @@ def transition(
             EvaluationJob.status.in_(allowed_states),
             EvaluationJob.state_version == expected_version,
             no_result,
+            EvaluationJob.claim_token.is_(None)
+            if claim_token is None
+            else (
+                (EvaluationJob.claim_token == claim_token)
+                & (EvaluationJob.lease_expires_at > func.clock_timestamp())
+            ),
         )
         .values(**values)
         .returning(EvaluationJob)

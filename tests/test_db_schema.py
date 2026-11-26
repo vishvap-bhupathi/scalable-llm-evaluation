@@ -72,11 +72,24 @@ def table_definition(sql: str, name: str) -> tuple[list[str], list[str]]:
     ]
     columns = [line for line in lines if not line.startswith("CONSTRAINT ")]
     constraints = sorted(line for line in lines if line.startswith("CONSTRAINT "))
-    return columns, constraints
+    columns.extend(
+        normalize(value)
+        for value in re.findall(rf"ALTER TABLE {name} ADD COLUMN (.*?);", sql, re.S)
+    )
+    constraints.extend(
+        "CONSTRAINT " + normalize(value)
+        for value in re.findall(rf"ALTER TABLE {name} ADD CONSTRAINT (.*?);", sql, re.S)
+    )
+    return columns, sorted(constraints)
 
 
 def test_schema_and_types() -> None:
-    assert set(Base.metadata.tables) == {"evaluation_jobs", "evaluation_results"}
+    assert set(Base.metadata.tables) == {
+        "evaluation_jobs",
+        "evaluation_results",
+        "evaluation_outbox",
+        "evaluation_attempts",
+    }
     jobs = EvaluationJob.__table__
     results = EvaluationResult.__table__
     assert isinstance(jobs.c.id.type, postgresql.UUID)
@@ -142,12 +155,13 @@ def test_all_constraints_are_named_and_indexes_are_focused() -> None:
     ]
     assert all(constraint.name for constraint in constraints)
     assert len({constraint.name for constraint in constraints}) == len(constraints)
-    assert len(check_sql("evaluation_jobs")) == 17
+    assert len(check_sql("evaluation_jobs")) == 21
     assert len(check_sql("evaluation_results")) == 8
     indexes = {index.name: index for index in EvaluationJob.__table__.indexes}
     assert set(indexes) == {
         "ix_evaluation_jobs_submitted_at_id",
         "ix_evaluation_jobs_queued_submitted_at_id",
+        "ix_evaluation_jobs_expired_leases",
     }
     partial = indexes["ix_evaluation_jobs_queued_submitted_at_id"]
     assert str(partial.dialect_options["postgresql"]["where"]) == "status = 'queued'"
@@ -204,7 +218,7 @@ def test_score_and_finite_measurement_guards() -> None:
     assert "< 'Infinity'::numeric" in checks["ck_evaluation_results_estimated_cost"]
 
 
-@pytest.mark.parametrize("table_name", ["evaluation_jobs", "evaluation_results"])
+@pytest.mark.parametrize("table_name", list(Base.metadata.tables))
 def test_frozen_migration_matches_model_ddl(offline_sql: str, table_name: str) -> None:
     expected = (
         str(
@@ -240,7 +254,12 @@ def test_offline_downgrade_order_and_revision_chain(
     )
     config = Config(str(ROOT / "alembic.ini"))
     scripts = ScriptDirectory.from_config(config)
-    assert scripts.get_heads() == [REVISION]
+    assert scripts.get_heads() == ["0003_outbox_reconciliation"]
+    assert (
+        scripts.get_revision("0003_outbox_reconciliation").down_revision
+        == "0002_outbox_execution"
+    )
+    assert scripts.get_revision("0002_outbox_execution").down_revision == REVISION
     assert scripts.get_revision(REVISION).down_revision is None
 
 

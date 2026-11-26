@@ -19,6 +19,7 @@ dependencies = [
     "alembic>=1.14,<2",
     "psycopg[binary]>=3.2,<4",
     "pydantic-settings>=2.7,<3",
+    "redis>=5,<9",
 ]
 
 [project.optional-dependencies]

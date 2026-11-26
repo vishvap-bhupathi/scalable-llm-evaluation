@@ -12,6 +12,7 @@ from pydantic import Field, StringConstraints, field_validator
 from sqlalchemy.orm import Session, sessionmaker
 
 from llm_eval.db.models import EvaluationJob, EvaluationResult
+from llm_eval.persistence import executions
 from llm_eval.persistence import jobs as repository
 from llm_eval.schemas.evaluation import (
     ContractModel,
@@ -86,12 +87,16 @@ class FailureReason(StrEnum):
     EVALUATION_FAILED = "evaluation_failed"
     UNSUPPORTED_METRIC = "unsupported_metric"
     INVALID_INPUT = "invalid_input"
+    UNSUPPORTED_EVALUATOR = "unsupported_evaluator"
 
 
 PUBLIC_ERRORS = {
     FailureReason.EVALUATION_FAILED: "Evaluation could not be completed.",
     FailureReason.UNSUPPORTED_METRIC: "A requested evaluation metric is unsupported.",
     FailureReason.INVALID_INPUT: "Evaluation input could not be processed.",
+    FailureReason.UNSUPPORTED_EVALUATOR: (
+        "The submitted evaluator is unsupported by this worker."
+    ),
 }
 
 
@@ -209,6 +214,7 @@ class JobService:
                 if job is None or job.request_fingerprint != digest:
                     raise IdempotencyConflict("submission key has different content")
             else:
+                repository.insert_initial_outbox(session, job_id)
                 job = repository.get_job(session, job_id)
             return job_record(job)
 
@@ -238,13 +244,23 @@ class JobService:
             return job_record(job)
 
     def complete(
-        self, job_id: UUID, expected_version: int, data: ResultData
+        self,
+        job_id: UUID,
+        expected_version: int,
+        data: ResultData,
+        *,
+        claim_token: UUID | None = None,
     ) -> JobRecord:
         validate_version(expected_version)
         data = ResultData.model_validate(data.model_dump())
         with self._sessions.begin() as session:
             job = repository.transition(
-                session, job_id, expected_version, ("processing",), "completed"
+                session,
+                job_id,
+                expected_version,
+                ("processing",),
+                "completed",
+                **({"claim_token": claim_token} if claim_token is not None else {}),
             )
             if job is None:
                 raise LifecycleConflict("job cannot be completed at this version/state")
@@ -269,6 +285,10 @@ class JobService:
                     **data.metadata.model_dump(),
                 },
             )
+            if claim_token is not None and not executions.finish_attempt(
+                session, job_id, claim_token, "completed", job.finished_at
+            ):
+                raise LifecycleConflict("processing attempt is missing or stale")
             return job_record(job)
 
     def fail(
@@ -276,6 +296,8 @@ class JobService:
         job_id: UUID,
         expected_version: int,
         reason: FailureReason = FailureReason.EVALUATION_FAILED,
+        *,
+        claim_token: UUID | None = None,
     ) -> JobRecord:
         validate_version(expected_version)
         reason = FailureReason(reason)
@@ -287,7 +309,12 @@ class JobService:
                 ("queued", "processing"),
                 "failed",
                 (reason.value, PUBLIC_ERRORS[reason]),
+                **({"claim_token": claim_token} if claim_token is not None else {}),
             )
             if job is None:
                 raise LifecycleConflict("job cannot be failed at this version/state")
+            if claim_token is not None and not executions.finish_attempt(
+                session, job_id, claim_token, "failed", job.finished_at, reason.value
+            ):
+                raise LifecycleConflict("processing attempt is missing or stale")
             return job_record(job)

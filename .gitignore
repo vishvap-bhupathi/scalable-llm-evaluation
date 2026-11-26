@@ -12,6 +12,7 @@ __pycache__/
 !.env.example
 !.env.postgres.example
 !.env.test.example
+.redis.*.conf
 
 # Testing and coverage
 .pytest_cache/
