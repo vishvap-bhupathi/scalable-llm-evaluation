@@ -4,9 +4,11 @@ A distributed evaluation service built with **Python 3.12, FastAPI, PostgreSQL,
 Redis Streams, and Docker Compose**. Submit a job through Swagger UI, let an
 independent worker evaluate it, and retrieve the persisted result.
 
-**Team:** Vishva Bhupathi and Abhinaya Allu.
+**Course:** CSCI 5253 — final project.
 
-[Five-minute demo guide](docs/demo-guide.md) · [Recorded scaling evidence](docs/benchmark-results.md)
+**Team members:** Vishva Pavani Bhupathi and Abhinaya Allu.
+
+[Recorded scaling evidence](docs/benchmark-results.md)
 
 **Verified locally:** 1,087 tests passed, including 216 PostgreSQL/Redis integration
 tests; zero failures or skips. Ruff, formatting, dependency, whitespace, isolated
@@ -42,12 +44,166 @@ before executing it, then commit the result before acknowledging Redis. Delivery
 is **at least once**: duplicates are expected and fenced by job state, versions,
 claim tokens, leases, and delivery generations.
 
-Four application services share one image: `api`, `dispatcher`, `worker`, and
-`maintenance`. Compose manages their lifecycle. Maintenance independently schedules
-expired-lease recovery and missing-notification reconciliation. Pending Redis
-message recovery runs within each worker.
+Four application services share one image; Compose manages their lifecycle:
 
-## Quick start: isolated local demo
+| Component | Responsibility |
+|---|---|
+| FastAPI (`api`) | Validate submissions, commit durable jobs, serve status/results and Swagger UI. |
+| PostgreSQL 17 | Store jobs, results, execution attempts, and transactional outbox events. |
+| Redis Streams | Deliver identifier-only notifications through a consumer group. |
+| Dispatcher (`dispatcher`) | Publish due outbox events and record confirmed Redis message IDs. |
+| Jaccard worker (`worker`) | Claim jobs, supervise scoring children and heartbeats, persist results, acknowledge messages, and recover pending deliveries. |
+| Maintenance (`maintenance`) | Independently schedule expired-lease recovery and missing-notification reconciliation. |
+
+## Requirements and dependencies
+
+- Git, Python **3.12**, and Docker Desktop with Docker Compose supporting
+  `env_file.format: raw` (the working demo was verified with Compose 5.6.1).
+- Available localhost ports: **55432** (PostgreSQL), **56380** (isolated Redis),
+  and **18000** (FastAPI). Do not reuse occupied ports or unrelated containers.
+- The supplied application limits total 1 GiB RAM for one replica of each service;
+  PostgreSQL and test Redis add limits of 512 MiB and 256 MiB. Leave additional
+  Docker/host headroom; these caps are not measured minimum system requirements.
+- Runtime packages: FastAPI, Pydantic, Uvicorn, SQLAlchemy, Alembic, psycopg 3,
+  pydantic-settings, and redis-py. Pytest, HTTPX, and Ruff support verification.
+- `pyproject.toml` defines dependencies; `requirements-dev.lock` pins versions and
+  hashes used by both the local environment and application image. The separate
+  semantic lock is optional: this deployment needs no model weights or paid APIs.
+
+Docker Desktop / Apple Silicon is verified. Linux host networking is not yet
+validated; the supplied runtime deliberately allowlists `host.docker.internal`.
+
+## Fresh installation and deployment
+
+These commands are for a **new checkout with fresh project resources**. They are
+documentation, not an automatic installer. If project credential files, containers,
+databases, or volumes already exist, preserve them and use the existing-runtime
+section below. Never replace credentials for an initialized PostgreSQL volume.
+No startup command resets data or applies migrations automatically.
+
+### 1. Clone and install locked Python tools
+
+```sh
+git clone https://github.com/vishvap-bhupathi/scalable-llm-evaluation.git
+cd scalable-llm-evaluation
+git switch main
+python3.12 -m venv .venv
+.venv/bin/python -m pip install --require-hashes -r requirements-dev.lock
+.venv/bin/python -m pip install --no-build-isolation --no-deps -e .
+```
+
+### 2. Generate local credentials without displaying them
+
+Run from the repository root. This refuses to overwrite any of the four files,
+uses generated passwords rather than examples, and creates files with mode 0600.
+All four files are Git-ignored. `.redis.dev.conf` satisfies the development
+Compose secret declaration; the command below starts only PostgreSQL from that
+project and does not enable development Redis processing.
+
+```sh
+.venv/bin/python - <<'SETUP'
+import os
+import secrets
+from pathlib import Path
+
+names = (".env.postgres", ".env.test", ".redis.dev.conf", ".redis.test.conf")
+if any(Path(name).exists() or Path(name).is_symlink() for name in names):
+    raise SystemExit("Existing private configuration found; refusing overwrite.")
+password = secrets.token_hex(32)
+url = (
+    f"postgresql+psycopg://llm_eval_local:{password}"
+    "@127.0.0.1:55432/llm_eval_test"
+)
+contents = {
+    ".env.postgres": (
+        "POSTGRES_USER=llm_eval_local\n"
+        f"POSTGRES_PASSWORD={password}\nPOSTGRES_DB=llm_eval_dev\n"
+    ),
+    ".env.test": f"LLM_EVAL_DATABASE_URL={url}\n",
+    ".redis.dev.conf": "requirepass " + secrets.token_hex(32) + "\n",
+    ".redis.test.conf": "requirepass " + secrets.token_hex(32) + "\n",
+}
+for name, content in contents.items():
+    descriptor = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w") as handle:
+        handle.write(content)
+print("Created private local configuration; no credentials displayed.")
+SETUP
+```
+
+The database URL contains driver, username, password, host, port, and database.
+Keep private files outside commits and screenshots. Placeholder `.env.*.example`
+files document the shape but must not be used unchanged as credentials.
+
+### 3. Start PostgreSQL and isolated Redis; initialize the test schema
+
+```sh
+docker compose --env-file .env.postgres -f compose.yaml up -d --wait postgres
+docker compose -f compose.redis-test.yaml up -d --wait redis
+# Fresh setup only: create the separate test database, never drop/reset a database.
+docker compose --env-file .env.postgres -f compose.yaml exec -T postgres sh -c 'exec createdb --username="$POSTGRES_USER" --owner="$POSTGRES_USER" llm_eval_test'
+```
+
+If `llm_eval_test` already exists, stop and inspect its identity/data rather than
+rerunning setup or clearing it. Apply the existing migrations only to the new,
+empty test database; its expected head is `0003_outbox_reconciliation`:
+
+```sh
+.venv/bin/python - <<'MIGRATE'
+import os
+import subprocess
+import sys
+from dotenv import dotenv_values
+from sqlalchemy.engine import make_url
+
+url = dotenv_values(".env.test", interpolate=False)["LLM_EVAL_DATABASE_URL"]
+target = make_url(url)
+if (target.drivername, target.host, target.port, target.database) != (
+    "postgresql+psycopg", "127.0.0.1", 55432, "llm_eval_test"
+) or target.query:
+    raise SystemExit("Unexpected database target; refusing migration.")
+env = os.environ.copy()
+env["LLM_EVAL_DATABASE_URL"] = url
+subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], env=env, check=True)
+subprocess.run([sys.executable, "-m", "alembic", "current"], env=env, check=True)
+MIGRATE
+```
+
+PostgreSQL also creates the default `llm_eval_dev` database on first initialization;
+this path never migrates or processes it. The demo is deliberately authorized
+only for `llm_eval_test` and Redis 56380. No historical jobs are backfilled.
+
+### 4. Authorize and start the four application services
+
+```sh
+.venv/bin/python scripts/prepare_demo.py --initialize-test-fixture
+docker compose -f compose.demo.yaml config --quiet
+docker compose -f compose.demo.yaml build api
+docker compose -f compose.demo.yaml up -d --no-build --wait api dispatcher worker maintenance
+docker compose -f compose.demo.yaml ps
+```
+
+Open **<http://127.0.0.1:18000/docs>** for FastAPI Swagger UI. Liveness is at
+`/health`; the API schema is at `/openapi.json`. HTTP examples follow below.
+The preparation step creates the designated empty stream/group and a private
+`.env.demo` containing explicit test-only authorization and the Redis run ID.
+
+The credential-generation and migration snippets above are for fresh installations;
+they must not be run against an existing configured workspace merely to restart it.
+
+## Existing configured runtime
+
+If `.env.demo` is already prepared for the current Redis instance, restart the
+application services using the existing image/settings without regenerating
+credentials, applying migrations, or requiring an empty database:
+
+```sh
+docker compose -f compose.demo.yaml up -d --no-build --wait api dispatcher worker maintenance
+docker compose -f compose.demo.yaml ps
+```
+
+The preparation procedure below is only for an uninitialized, empty test fixture.
+Do not rerun it just to restart an application with persisted jobs.
 
 Requirements: Docker Desktop with Compose supporting `env_file.format: raw`,
 Python 3.12 for the setup/test scripts, and the existing project virtual environment.
@@ -69,7 +225,8 @@ and isolated test Redis on 56380. It never enables development processing.
    ```sh
    .venv/bin/python scripts/prepare_demo.py --initialize-test-fixture
    docker compose -f compose.demo.yaml config --quiet
-   docker compose -f compose.demo.yaml up --build -d api dispatcher worker maintenance
+   docker compose -f compose.demo.yaml build api
+   docker compose -f compose.demo.yaml up -d --no-build --wait api dispatcher worker maintenance
    docker compose -f compose.demo.yaml ps
    ```
 
@@ -90,7 +247,7 @@ retaining database-name, port, revision, Redis run-ID, namespace, and authorizat
 checks. Host execution still defaults to `127.0.0.1`. Linux Docker installations
 may need different networking and are not yet verified.
 
-### Swagger demonstration
+### Submit an evaluation and retrieve its result
 
 Use **POST /evaluations → Try it out** with:
 
@@ -110,6 +267,19 @@ Copy that ID into **GET /evaluations/{job_id}/status**, then
 200 with `relevance_score: 0.3333333333333333`. No manual dispatch/worker call is
 needed. A terminal failed job returns 200 with `status: "failed"` and a sanitized
 error, without invented scores or measurements.
+
+The same operations are available from a terminal:
+
+```sh
+curl -i -X POST http://127.0.0.1:18000/evaluations \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: course-example-1' \
+  --data '{"prompt":"alpha beta","response":"beta gamma","metrics":["relevance"],"evaluator":"jaccard"}'
+# Paste the UUID returned by POST; repeat the GET if it returns 202.
+JOB_ID='PASTE_RETURNED_UUID_HERE'
+curl -i "http://127.0.0.1:18000/evaluations/$JOB_ID/status"
+curl -i "http://127.0.0.1:18000/evaluations/$JOB_ID"
+```
 
 Matching idempotent submissions return the same job and its actual current state;
 conflicting reuse returns 409. Keys are globally scoped until authentication and
