@@ -1,0 +1,40 @@
+# Separate Redis-only project: never merge this file into the development project.
+name: llm-eval-redis-test
+
+services:
+  redis:
+    image: redis:8.10.3-alpine3.23@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff8982feb327476f4911935c3
+    restart: "no"
+    entrypoint: ["sh", "/usr/local/bin/llm-eval-redis-start"]
+    command: ["--maxmemory", "64mb"]
+    ports:
+      - "127.0.0.1:56380:6379"
+    volumes:
+      - redis_data:/data
+      - ./docker/redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
+      - ./docker/redis/start.sh:/usr/local/bin/llm-eval-redis-start:ro
+    secrets:
+      - source: redis_auth
+        target: redis_auth
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$(awk '$$1 == \"requirepass\" {print $$2}' /run/secrets/redis_auth)\" redis-cli --no-auth-warning ping | grep -qx PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    cpus: 0.5
+    mem_limit: 256m
+    shm_size: 16m
+    stop_grace_period: 30s
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  redis_data:
+
+secrets:
+  redis_auth:
+    file: ${LLM_EVAL_REDIS_TEST_AUTH_FILE:-./.redis.test.conf}
