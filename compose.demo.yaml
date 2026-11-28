@@ -1,0 +1,64 @@
+# Test-only application project. Existing PostgreSQL/Redis services are untouched.
+name: llm-eval-demo
+x-application: &application
+  image: llm-eval-app:local
+  build: .
+  env_file:
+    - path: .env.demo
+      format: raw
+  init: true
+  restart: "on-failure:3"
+  stop_grace_period: 35s
+  read_only: true
+  tmpfs: ["/tmp:rw,noexec,nosuid,size=16m,mode=1777"]
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: ["ALL"]
+  logging:
+    driver: local
+    options: {max-size: "10m", max-file: "3"}
+
+services:
+  api:
+    <<: *application
+    ports: ["127.0.0.1:18000:8000"]
+    cpus: 0.5
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 6
+      start_period: 10s
+  dispatcher:
+    <<: *application
+    command: ["llm-eval-dispatcher", "--run"]
+    healthcheck:
+      test: ["CMD", "llm-eval-dispatcher", "--validate-only"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    cpus: 0.25
+    mem_limit: 192m
+  worker:
+    <<: *application
+    command: ["llm-eval-worker", "--run"]
+    healthcheck:
+      test: ["CMD", "llm-eval-worker", "--validate-only"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    cpus: 1.0
+    mem_limit: 384m
+  maintenance:
+    <<: *application
+    command: ["llm-eval-maintenance", "--run"]
+    healthcheck:
+      test: ["CMD", "llm-eval-maintenance", "--validate-only"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    cpus: 0.25
+    mem_limit: 192m

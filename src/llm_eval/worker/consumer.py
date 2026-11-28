@@ -68,7 +68,11 @@ class StreamMessage:
 
 
 class ConsumerError(RuntimeError):
-    """Safe transport error; never includes Redis credentials or raw responses."""
+    """Safe transport error, with parent-only diagnostics for retry classification."""
+
+    def __init__(self, message: str, *, source: RedisError | None = None):
+        super().__init__(message)
+        self.source = source
 
 
 @dataclass(frozen=True)
@@ -92,8 +96,10 @@ class RedisStreamConsumer:
         except ResponseError as exc:
             if not str(exc).startswith("BUSYGROUP "):
                 raise ConsumerError("Consumer group initialization failed.") from None
-        except RedisError:
-            raise ConsumerError("Consumer group initialization failed.") from None
+        except RedisError as error:
+            raise ConsumerError(
+                "Consumer group initialization failed.", source=error
+            ) from None
 
     def read_one(self) -> StreamMessage | None:
         try:
@@ -104,8 +110,8 @@ class RedisStreamConsumer:
                 count=1,
                 block=self.settings.block_ms,
             )
-        except RedisError:
-            raise ConsumerError("Redis consumption failed.") from None
+        except RedisError as error:
+            raise ConsumerError("Redis consumption failed.", source=error) from None
         if not rows:
             return None
         if len(rows) != 1 or rows[0][0] != self.settings.stream or len(rows[0][1]) != 1:
@@ -121,8 +127,8 @@ class RedisStreamConsumer:
                 )
                 == 1
             )
-        except RedisError:
-            raise ConsumerError("Redis acknowledgement failed.") from None
+        except RedisError as error:
+            raise ConsumerError("Redis acknowledgement failed.", source=error) from None
 
     def pending_entries(self, start: str, count: int) -> list[PendingEntry]:
         try:
@@ -130,8 +136,10 @@ class RedisStreamConsumer:
             rows = self.client.xpending_range(
                 self.settings.stream, self.settings.group, start, "+", count
             )
-        except RedisError:
-            raise ConsumerError("Redis pending inspection failed.") from None
+        except RedisError as error:
+            raise ConsumerError(
+                "Redis pending inspection failed.", source=error
+            ) from None
         if not isinstance(rows, list) or len(rows) > count:
             raise ConsumerError("Unexpected Redis pending shape.")
         result = []
@@ -155,8 +163,8 @@ class RedisStreamConsumer:
             rows = self.client.xrange(
                 self.settings.stream, min=message_id, max=message_id, count=1
             )
-        except RedisError:
-            raise ConsumerError("Redis pending read failed.") from None
+        except RedisError as error:
+            raise ConsumerError("Redis pending read failed.", source=error) from None
         return self._single_pending(rows, message_id)
 
     def reclaim(self, message_id: str, min_idle_ms: int) -> StreamMessage | None:
@@ -168,8 +176,8 @@ class RedisStreamConsumer:
                 min_idle_ms,
                 [message_id],
             )
-        except RedisError:
-            raise ConsumerError("Redis pending reclaim failed.") from None
+        except RedisError as error:
+            raise ConsumerError("Redis pending reclaim failed.", source=error) from None
         return self._single_pending(rows, message_id)
 
     @staticmethod

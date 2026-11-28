@@ -8,6 +8,7 @@ from typing import Annotated, Callable, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
+from llm_eval.runtime.control import StopToken
 from llm_eval.services.jobs import LifecycleConflict
 from llm_eval.worker.service import JaccardWorker, WorkerDatabaseError
 
@@ -31,7 +32,7 @@ class PendingOutcome:
 @dataclass(frozen=True)
 class PendingReport:
     outcomes: tuple[PendingOutcome, ...] = ()
-    state: Literal["scanned", "cooldown", "busy"] = "scanned"
+    state: Literal["scanned", "cooldown", "busy", "stopped"] = "scanned"
 
 
 class PendingRecovery:
@@ -41,7 +42,9 @@ class PendingRecovery:
         settings: PendingSettings | None = None,
         *,
         clock: Callable[[], float] = monotonic,
+        stop: StopToken | None = None,
     ) -> None:
+        self.stop = stop
         self.worker = worker
         self.settings = settings or PendingSettings()
         self.clock = clock
@@ -50,6 +53,8 @@ class PendingRecovery:
         self._lock = Lock()
 
     def recover_once(self) -> PendingReport:
+        if self.stop is not None and self.stop.requested:
+            return PendingReport(state="stopped")
         if not self._lock.acquire(blocking=False):
             return PendingReport(state="busy")
         scanned = False
@@ -63,6 +68,8 @@ class PendingRecovery:
             self._cursor = "(" + entries[-1].message_id if entries else "-"
             outcomes = []
             for entry in entries:
+                if self.stop is not None and self.stop.requested:
+                    break
                 if entry.idle_ms < self.settings.min_idle_ms:
                     outcomes.append(PendingOutcome(entry.message_id, "recent"))
                     continue
@@ -81,9 +88,9 @@ class PendingRecovery:
                 except LifecycleConflict:
                     outcomes.append(PendingOutcome(entry.message_id, "state_conflict"))
                     continue
-                except SQLAlchemyError:
+                except SQLAlchemyError as error:
                     raise WorkerDatabaseError(
-                        "Pending database inspection failed."
+                        "Pending database inspection failed.", source=error
                     ) from None
                 if decision not in {"ready", "terminal", "obsolete"}:
                     outcomes.append(PendingOutcome(entry.message_id, decision))

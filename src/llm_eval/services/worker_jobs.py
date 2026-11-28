@@ -9,7 +9,7 @@ from uuid import UUID
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
-from llm_eval.db.models import EvaluationResult
+from llm_eval.db.models import EvaluationJob, EvaluationResult
 from llm_eval.dispatch.contracts import EventEnvelope
 from llm_eval.persistence import executions, jobs
 from llm_eval.services.jobs import (
@@ -127,6 +127,37 @@ class WorkerJobService:
                 token,
                 claimed.started_at + timedelta(seconds=self.execution_timeout_seconds),
             )
+
+    def remaining_budget(self, claim: WorkerClaim) -> tuple[float, float]:
+        """Read DB-clock deadlines and ownership in a short, lock-free transaction."""
+        if claim.execution_deadline is None:
+            raise LifecycleConflict("claim has no execution deadline")
+        with self.sessions.begin() as session:
+            row = session.execute(
+                select(
+                    EvaluationJob.started_at,
+                    EvaluationJob.lease_expires_at,
+                    func.clock_timestamp(),
+                ).where(
+                    EvaluationJob.id == claim.job.job_id,
+                    EvaluationJob.status == "processing",
+                    EvaluationJob.claim_token == claim.token,
+                    EvaluationJob.state_version == claim.job.state_version,
+                )
+            ).one_or_none()
+            if row is None or row[0] is None or row[1] is None:
+                raise LifecycleConflict("scoring ownership is stale")
+            deadline = min(
+                claim.execution_deadline,
+                row[0] + timedelta(seconds=self.execution_timeout_seconds),
+            )
+            remaining, lease = (
+                (deadline - row[2]).total_seconds(),
+                (row[1] - row[2]).total_seconds(),
+            )
+            if remaining <= 0 or lease <= 0:
+                raise LifecycleConflict("scoring ownership expired")
+            return remaining, lease
 
     def heartbeat(self, claim: WorkerClaim, lease_seconds: float = 60) -> datetime:
         if (

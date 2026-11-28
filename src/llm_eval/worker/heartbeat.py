@@ -34,6 +34,7 @@ class HeartbeatController:
         if self.settings.interval_seconds >= self.settings.lease_seconds:
             raise ValueError("heartbeat interval must be shorter than the lease")
         self.clock = clock
+        self.last_database_error: SQLAlchemyError | None = None
         self._lock = Lock()
         self._claim: WorkerClaim | None = None
         self._next_due = 0.0
@@ -48,6 +49,7 @@ class HeartbeatController:
         with self._lock:
             if self._claim is not None:
                 raise ValueError("heartbeat controller already has an active claim")
+            self.last_database_error = None
             self._claim = claim
             self._next_due = self.clock() + self.settings.interval_seconds
             self._remaining = math.ceil(duration / self.settings.interval_seconds) + 1
@@ -74,7 +76,8 @@ class HeartbeatController:
             except LifecycleConflict:
                 self._claim = None
                 return "lost_claim"
-            except SQLAlchemyError:
+            except SQLAlchemyError as error:
+                self.last_database_error = error
                 self._claim = None
                 return "database_error"
             self._next_due = self.clock() + self.settings.interval_seconds

@@ -1,20 +1,27 @@
 """Bounded worker with opt-in external heartbeat control; no retry/recovery loop."""
 
 from dataclasses import dataclass
+from typing import Callable
 
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
-from llm_eval.evaluation.engine import EvaluationEngine
+from llm_eval.evaluation.engine import EvaluationEngine, EvaluationOutcome
 from llm_eval.evaluation.relevance import TokenOverlapEvaluator
+from llm_eval.runtime.control import StopToken
 from llm_eval.services.jobs import (
     EvaluatorSpec,
     FailureReason,
     LifecycleConflict,
     ResultData,
 )
-from llm_eval.services.worker_jobs import ClaimDecision, WorkerJobService
+from llm_eval.services.worker_jobs import ClaimDecision, WorkerClaim, WorkerJobService
 from llm_eval.worker.consumer import ConsumerError, RedisStreamConsumer, StreamMessage
+from llm_eval.worker.errors import (
+    ScoringCancelled,
+    ScoringSupervisorError,
+    WorkerDatabaseError,
+)
 from llm_eval.worker.heartbeat import HeartbeatController
 
 
@@ -24,10 +31,6 @@ class WorkerReport:
     acknowledged: bool = False
 
 
-class WorkerDatabaseError(RuntimeError):
-    """Database state could be uncertain; leave the Redis delivery pending."""
-
-
 class JaccardWorker:
     def __init__(
         self,
@@ -35,7 +38,10 @@ class JaccardWorker:
         jobs: WorkerJobService,
         *,
         heartbeats: HeartbeatController | None = None,
+        scoring: Callable[[WorkerClaim], EvaluationOutcome] | None = None,
+        stop: StopToken | None = None,
     ):
+        self.scoring, self.stop = scoring, stop
         self.consumer = consumer
         self.jobs = jobs
         self.engine = EvaluationEngine(TokenOverlapEvaluator())
@@ -53,6 +59,8 @@ class JaccardWorker:
         self.heartbeats = heartbeats
 
     def run_once(self) -> WorkerReport:
+        if self.stop is not None and self.stop.requested:
+            return WorkerReport("shutdown")
         message = self.consumer.read_one()
         if message is None:
             return WorkerReport("idle")
@@ -64,6 +72,8 @@ class JaccardWorker:
             envelope = message.envelope()
         except (ValueError, ValidationError, TypeError):
             return WorkerReport("invalid_message")
+        if self.stop is not None and self.stop.requested:
+            return WorkerReport("shutdown")
         active_token = None
         try:
             decision = self.jobs.claim_event(
@@ -91,7 +101,15 @@ class JaccardWorker:
                     outcome = "failed"
                 else:
                     try:
-                        measured = self.engine.evaluate(decision.job.request)
+                        measured = (
+                            self.scoring(decision)
+                            if self.scoring is not None
+                            else self.engine.evaluate(decision.job.request)
+                        )
+                    except ScoringCancelled:
+                        return WorkerReport("abandoned")
+                    except (WorkerDatabaseError, ScoringSupervisorError):
+                        raise
                     except Exception:
                         # Persist only a fixed public failure reason, never raw text.
                         self.jobs.fail(decision, FailureReason.EVALUATION_FAILED)
@@ -103,8 +121,10 @@ class JaccardWorker:
                         outcome = "completed"
         except LifecycleConflict:
             return WorkerReport("state_conflict")
-        except SQLAlchemyError:
-            raise WorkerDatabaseError("Worker database operation failed.") from None
+        except SQLAlchemyError as error:
+            raise WorkerDatabaseError(
+                "Worker database operation failed.", source=error
+            ) from None
         finally:
             if self.heartbeats is not None and active_token is not None:
                 self.heartbeats.deactivate(active_token)

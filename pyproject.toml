@@ -22,6 +22,11 @@ dependencies = [
     "redis>=5,<9",
 ]
 
+[project.scripts]
+llm-eval-dispatcher = "llm_eval.runtime.cli:dispatcher_main"
+llm-eval-worker = "llm_eval.runtime.cli:worker_main"
+llm-eval-maintenance = "llm_eval.runtime.cli:maintenance_main"
+
 [project.optional-dependencies]
 semantic = ["sentence-transformers>=3.4,<6"]
 dev = [
