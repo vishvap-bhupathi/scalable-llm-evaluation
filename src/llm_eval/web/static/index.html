@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#587E8A" />
+    <meta
+      name="description"
+      content="A clear, honest view of shared vocabulary in AI responses. Eval Studio runs evaluations through a reliable distributed service."
+    />
+    <title>Eval Studio · Evaluation, made clear</title>
+    <link rel="icon" type="image/svg+xml" href="/studio-assets/mark.svg" />
+    <link rel="stylesheet" href="/studio-assets/studio.css" />
+    <script src="/studio-assets/studio.js" defer></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#content">Skip to content</a>
+    <div class="app-shell">
+      <aside class="sidebar" id="sidebar" aria-label="Main navigation">
+        <a class="brand" href="#overview" aria-label="Eval Studio home"
+          ><img
+            src="/studio-assets/mark.svg"
+            width="38"
+            height="38"
+            alt=""
+          /><span
+            >Eval<span class="brand-light">Studio</span
+            ><small>A LITTLE MORE CLARITY</small></span
+          ></a
+        >
+        <div class="workspace-label">YOUR WORKSPACE</div>
+        <nav id="navigation"></nav>
+        <div class="sidebar-bottom">
+          <div class="course-mark">
+            <span class="course-dot"></span>
+            <div>
+              Built to explore.<br /><strong>Designed to scale.</strong>
+            </div>
+          </div>
+          <p>CSCI 5253 · Fall 2026</p>
+          <a href="/docs" target="_blank" rel="noopener" class="developer-link"
+            >Developer documentation <span aria-hidden="true">↗</span></a
+          >
+        </div>
+      </aside>
+      <div class="main-shell">
+        <header class="topbar">
+          <div class="topbar-left">
+            <button
+              id="menu-toggle"
+              class="icon-button menu-toggle"
+              aria-controls="sidebar"
+              aria-expanded="false"
+              aria-label="Open navigation"
+            >
+              ☰</button
+            ><span class="breadcrumb"
+              >Workspace <span>/</span>
+              <strong id="breadcrumb-page">Overview</strong></span
+            >
+          </div>
+          <div class="topbar-right">
+            <span id="api-health" class="connection neutral">Checking API</span
+            ><span class="avatar" aria-label="Eval Studio workspace">ES</span>
+          </div>
+        </header>
+        <main id="content" tabindex="-1">
+          <div class="loading-screen">
+            <span class="spinner"></span>Opening your workspace…
+          </div>
+        </main>
+        <footer class="footer">
+          <span
+            >Eval Studio <span class="footer-divider">/</span> Scalable LLM
+            Evaluation &amp; Observability</span
+          ><span>Built with curiosity. Measured with care.</span>
+        </footer>
+      </div>
+    </div>
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  </body>
+</html>

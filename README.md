@@ -1,8 +1,8 @@
 # Scalable LLM Evaluation and Observability Service
 
 A distributed evaluation service built with **Python 3.12, FastAPI, PostgreSQL,
-Redis Streams, and Docker Compose**. Submit a job through Swagger UI, let an
-independent worker evaluate it, and retrieve the persisted result.
+Redis Streams, and Docker Compose**. Submit a job through Eval Studio or Swagger
+UI, let an independent worker evaluate it, and retrieve the persisted result.
 
 **Course:** CSCI 5253 — final project.
 
@@ -10,15 +10,64 @@ independent worker evaluate it, and retrieve the persisted result.
 
 [Recorded scaling evidence](docs/benchmark-results.md)
 
-**Verified locally:** 1,087 tests passed, including 216 PostgreSQL/Redis integration
-tests; zero failures or skips. Ruff, formatting, dependency, whitespace, isolated
-imports/CLI help, and migration-hash checks passed.
+**Recorded backend verification:** 1,087 tests passed, including 216 PostgreSQL/Redis
+integration tests; zero failures or skips. The frontend revision passes 887
+database-independent tests and real isolated browser-to-worker checks. The live
+integration suite is not run concurrently with the active demo. Historical
+benchmark results below are not live metrics.
 
 The working runtime currently evaluates relevance with a deterministic Jaccard
 baseline. It demonstrates durable asynchronous processing and failure recovery;
 it does **not** claim to measure semantic relevance, factual correctness, or
 faithfulness. The optional Sentence Transformers evaluator exists internally,
 but semantic execution is disabled in the worker runtime.
+
+## Eval Studio frontend
+
+Open **<http://127.0.0.1:18000/>** for the local user interface. Swagger remains
+available at `/docs`. The interface uses bundled HTML/CSS/vanilla JavaScript and
+inline SVG charts; no CDN, external font, or chart service is needed.
+
+Navigation includes Overview, New Evaluation, Evaluation History, System Insights,
+and About the Project. Submissions use the existing asynchronous job API; results
+are polled and displayed only after the backend reports their persisted state.
+
+- Reports label the saved numerical score and percentage as **vocabulary overlap**,
+  show original texts with shared vocabulary highlighted, and include collapsed
+  calculation and advanced-detail sections with JSON copy/export.
+- The read-only `/studio/evaluations/{job_id}/report` adapter retrieves saved input
+  texts and explains them using the exact shared Python tokenizer used by Jaccard.
+  It does not run inference, create jobs, or compute a replacement result. Python
+  Unicode case-folding, ASCII extraction, original text segments, and set counts
+  are computed server-side; the browser does not maintain a second tokenizer.
+- History saves up to 50 job IDs in browser-local storage. Prompt/response texts
+  and scores are fetched from the backend, not persisted in local storage. It is
+  not a system-wide job listing. Browser storage being unavailable is handled
+  with session-only history.
+- `/health` supplies API liveness only. Redis, worker health, queue depth, and
+  system-wide statistics are not invented. Benchmark charts are explicitly
+  historical, with the recorded methodology and limitations.
+- Private team-photo copies live in Git-ignored `data/studio-team/vishva.webp`
+  and `data/studio-team/abhinaya.webp`. The API alone mounts that directory
+  read-only. These optimized images have no EXIF metadata and are excluded from
+  the build context and package. Missing images show initials. Do not add the
+  supplied photos or verification screenshots to Git without explicit approval.
+
+To deploy the frontend on the **already configured, authorized isolated demo**:
+
+```sh
+docker compose -f compose.demo.yaml build api
+docker compose -f compose.demo.yaml up -d --no-deps --no-build api
+```
+
+This updates only the API container. The existing dispatcher, worker, maintenance,
+PostgreSQL, and Redis containers stay running. For a fresh installation, follow
+all setup steps below first. No schema migration is introduced by Eval Studio.
+
+The report adapter exposes original submitted text to anyone who knows the job
+ID; the service still has no authentication. Keep it localhost-only and use
+non-sensitive demo inputs. Result rendering escapes user content, and the UI
+serves a self-only content security policy.
 
 ## Architecture
 

@@ -20,6 +20,8 @@ x-application: &application
 services:
   api:
     <<: *application
+    volumes:
+      - ./data/studio-team:/app/data/studio-team:ro
     ports: ["127.0.0.1:18000:8000"]
     cpus: 0.5
     mem_limit: 256m

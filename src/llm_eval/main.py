@@ -4,6 +4,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 
@@ -13,6 +14,8 @@ from llm_eval.api.health import router as health_router
 from llm_eval.config import ApplicationSettings, DatabaseSettings
 from llm_eval.db.session import build_engine, build_session_factory
 from llm_eval.services.jobs import JobService
+from llm_eval.web.routes import STATIC
+from llm_eval.web.routes import router as studio_router
 
 
 def create_app() -> FastAPI:
@@ -45,4 +48,6 @@ def create_app() -> FastAPI:
     register_error_handlers(app)
     app.include_router(health_router)
     app.include_router(evaluations_router)
+    app.include_router(studio_router)
+    app.mount("/studio-assets", StaticFiles(directory=STATIC), name="studio-assets")
     return app
